@@ -5,3 +5,4 @@ bin/finder-server text eol=lf
 *.json text eol=lf
 *.html text eol=lf
 *.md text eol=lf
+*.cs text eol=lf

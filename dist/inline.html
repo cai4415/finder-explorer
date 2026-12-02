@@ -282,6 +282,7 @@
         items: [],
         selectedPath: null,
         receivedInitial: false,
+        lastToolInputArgs: null,
       };
 
       let rpcId = 1;
@@ -318,7 +319,7 @@
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             pending.delete(id);
-            reject(new Error(`请求超时: ${method}`));
+            reject(new Error(`请求超时（服务可能已重启，请新开会话或刷新重试）: ${method}`));
           }, 15000);
           pending.set(id, {
             resolve: (res) => { clearTimeout(timer); resolve(res); },
@@ -597,6 +598,11 @@
 
         if (msg.method === 'ui/notifications/host-context-changed') {
           applyHostContext(msg.params);
+        } else if (msg.method === 'ui/notifications/tool-input') {
+          const args = msg.params && msg.params.arguments;
+          if (args && typeof args === 'object') {
+            state.lastToolInputArgs = args;
+          }
         } else if (msg.method === 'ui/notifications/tool-result') {
           state.receivedInitial = true;
           const sc = msg.params && msg.params.structuredContent;
@@ -618,7 +624,7 @@
         try {
           const initRes = await sendRequest('ui/initialize', {
             protocolVersion: '2026-01-26',
-            appInfo: { name: 'Finder Inline Card', version: '1.0.0' },
+            appInfo: { name: 'Finder Inline Card', version: '1.2.1' },
             appCapabilities: {},
           });
           if (initRes && initRes.hostContext) applyHostContext(initRes.hostContext);
@@ -626,8 +632,12 @@
 
           setTimeout(() => {
             if (!state.receivedInitial) {
-              callServerTool('show_files_inline', {})
+              const fallbackArgs = state.lastToolInputArgs && typeof state.lastToolInputArgs === 'object'
+                ? state.lastToolInputArgs
+                : {};
+              callServerTool('show_files_inline', fallbackArgs)
                 .then((res) => {
+                  if (state.receivedInitial) return;
                   const sc = res && res.structuredContent;
                   if (sc) {
                     if (sc.platform) state.platform = sc.platform;
@@ -638,12 +648,15 @@
                   }
                 })
                 .catch((err) => {
+                  if (state.receivedInitial) return;
                   elList.innerHTML = `<div class="empty">加载失败：${err.message}</div>`;
+                  reportSize();
                 });
             }
-          }, 250);
+          }, 900);
         } catch (err) {
           elList.innerHTML = `<div class="empty">连接失败：${err.message}</div>`;
+          reportSize();
         }
       }
 

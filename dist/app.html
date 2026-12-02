@@ -633,6 +633,7 @@
         editingPath: false,
         connected: false,
         receivedInitialResult: false,
+        lastToolInputArgs: null,
       };
 
       let rpcId = 1;
@@ -671,7 +672,7 @@
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             pendingRequests.delete(id);
-            reject(new Error(`请求超时: ${method}`));
+            reject(new Error(`请求超时（服务可能已重启，请点击刷新或重载插件）: ${method}`));
           }, 15000);
 
           pendingRequests.set(id, {
@@ -746,8 +747,11 @@
           applyHostContext(msg.params);
         } else if (msg.method === 'ui/notifications/tool-input') {
           const args = msg.params && msg.params.arguments;
-          if (args && args.mode === 'artifacts') {
-            state.mode = 'artifacts';
+          if (args && typeof args === 'object') {
+            state.lastToolInputArgs = args;
+            if (args.mode === 'artifacts') {
+              state.mode = 'artifacts';
+            }
           }
         } else if (msg.method === 'ui/notifications/tool-result') {
           state.receivedInitialResult = true;
@@ -1359,7 +1363,7 @@
         try {
           const initResult = await sendRequest('ui/initialize', {
             protocolVersion: '2026-01-26',
-            appInfo: { name: 'Finder Explorer', version: '1.0.0' },
+            appInfo: { name: 'Finder Explorer', version: '1.2.1' },
             appCapabilities: {},
           });
           if (initResult && initResult.hostContext) {
@@ -1374,13 +1378,20 @@
 
           setTimeout(() => {
             if (!state.receivedInitialResult) {
-              callServerTool('open_finder_browser', {})
-                .then((res) => handleStructuredPayload(res.structuredContent))
+              const fallbackArgs = state.lastToolInputArgs && typeof state.lastToolInputArgs === 'object'
+                ? state.lastToolInputArgs
+                : {};
+              callServerTool('open_finder_browser', fallbackArgs)
+                .then((res) => {
+                  if (!state.receivedInitialResult) handleStructuredPayload(res.structuredContent);
+                })
                 .catch((err) => {
-                  el.listContainer.innerHTML = `<div class="empty-state">加载失败：${escapeHtml(err.message)}</div>`;
+                  if (!state.receivedInitialResult) {
+                    el.listContainer.innerHTML = `<div class="empty-state">加载失败：${escapeHtml(err.message)}</div>`;
+                  }
                 });
             }
-          }, 250);
+          }, 800);
         } catch (err) {
           el.listContainer.innerHTML = `<div class="empty-state">与宿主通信失败：${escapeHtml(err.message)}</div>`;
         }

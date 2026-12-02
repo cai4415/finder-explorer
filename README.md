@@ -20,7 +20,7 @@
 * 用 **MCP App 内嵌卡片（`show_files_inline`）** 把交互式文件列表直接放进对话消息流；
 * 用 **MCP App 侧边栏浏览器（`open_finder_browser`）** 提供工作区、近期项目与 `~/.gemini/antigravity/brain` 的统一浏览视图；
 * 在卡片/面板内**双击任意文件**，由后端 MCP Server 安全执行系统定位命令：
-  * **Windows**：`explorer.exe /select,"<path>"`（使用 `spawnDetached` + `windowsVerbatimArguments: true` 免疫空格、中文路径与 `explorer.exe` 非零退出码误报）；
+  * **Windows**：优先通过系统内置 `.NET Framework` 按需编译并缓存轻量原生 Helper（`server/win-reveal.cs`），调用 Win32 `SHOpenFolderAndSelectItems` + 窗口前台激活，彻底解决中文/空格/英文逗号 `,` 路径失效及资源管理器窗口被压在后台的问题（无编译器时自动降级回 `explorer.exe /select`）；
   * **macOS**：`execFile("open", ["-R", targetPath])`；
   * **Linux**：`xdg-open` 打开文件所在目录。
 
@@ -32,12 +32,12 @@
 
 1. **通用 Node.js 启动**：`mcp_config.json` 改为直接由 `node` 启动 `server/index.mjs`，Windows 无需依赖 `bash`。
 2. **Windows 路径与盘符修复**：
-   - 使用 Node.js 原生 `fileURLToPath` 正确解析 Windows `file:///C:/...` URI，兼容 `~\` 路径展开；
+   - 使用 Node.js 原生 `fileURLToPath` 正确解析 Windows `file:///C:/...` URI，兼容 `~\`、带 `:行号`/`#L行号` 后缀与相对路径容错；
    - 修复 `buildBreadcrumbs` 在 Windows 盘符根目录（如 `C:\`）下 `path.basename` 为空导致面包屑缺失的问题；
-   - 使用 `path.parse(cwd).root` 替代硬编码 `'/'` 根路径判断。
+   - 使用不区分大小写的 `samePath` 与 `path.parse(cwd).root` 替代硬编码 `'/'` 根路径判断，并自动扫描 `~/Documents/antigravity` 与 `~/Projects` 近期工作区。
 3. **跨平台文件定位与打开**：
    - `reveal_in_finder` 与 `open_in_system` 均兼容 `win32` / `darwin` / `linux`；
-   - `structuredContent` 透传 `platform` 字段，前端 UI（`dist/app.html`、`dist/inline.html`）自动按当前系统切换提示与按钮文案（Windows 显示 **“资源管理器 / 定位”**，macOS 显示 **“访达”**），并修复 `split(/[\\/]/`)` 兼容反斜杠路径提取文件名。
+   - `structuredContent` 透传 `platform` 字段，前端 UI（`dist/app.html`、`dist/inline.html`）自动按当前系统切换提示与按钮文案（Windows 显示 **“资源管理器 / 定位”**，macOS 显示 **“访达”**），修复 `split(/[\\/]/`)` 兼容反斜杠路径提取文件名，并消除 `250ms` 竞态覆盖与超时无提示问题。
 
 ---
 
@@ -78,7 +78,9 @@ finder-explorer/
 ├── plugin.json                         # 插件清单（名称、描述、图标、推荐提示词）
 ├── mcp_config.json                     # MCP 服务注册配置（node 直接启动 server/index.mjs）
 ├── bin/finder-server                   # 原 POSIX 启动脚本（保留兼容）
-├── server/index.mjs                    # 零依赖跨平台 Node.js MCP Server（tools + resources）
+├── server/
+│   ├── index.mjs                       # 零依赖跨平台 Node.js MCP Server（tools + resources）
+│   └── win-reveal.cs                   # Windows 原生 Shell32 定位/置顶 Helper 源码（按需编译缓存）
 ├── dist/
 │   ├── inline.html                     # 消息流内嵌文件卡片（单文件自包含）
 │   └── app.html                        # 侧边栏/全局文件浏览器（单文件自包含）

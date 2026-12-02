@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -19,7 +20,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const APP_URI = 'ui://finder-explorer/app.html';
 const INLINE_URI = 'ui://finder-explorer/inline.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
-const SERVER_INFO = { name: 'finder-explorer', version: '1.0.0' };
+const SERVER_INFO = { name: 'finder-explorer', version: '1.2.1' };
 
 function parseArgs(argv) {
   let dataDir = null;
@@ -73,9 +74,34 @@ function saveState(nextState) {
 
 let appState = loadState();
 
+function samePath(a, b) {
+  if (!a || !b) return false;
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return IS_WIN ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function stripOptionalLineSuffix(candidate) {
+  if (!candidate) return candidate;
+  if (pathExists(candidate)) return candidate;
+  const hashStripped = candidate.replace(/#L\d+(?:-L?\d+)?$/i, '');
+  if (hashStripped !== candidate && pathExists(hashStripped)) {
+    return hashStripped;
+  }
+  const lineStripped = candidate.replace(/:\d+(?::\d+)?$/, '');
+  if (lineStripped !== candidate && pathExists(lineStripped)) {
+    return lineStripped;
+  }
+  return candidate;
+}
+
 function expandPath(inputPath) {
   if (!inputPath || typeof inputPath !== 'string') return '';
   let trimmed = inputPath.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed) return '';
   if (trimmed.startsWith('file://')) {
     try {
       trimmed = fileURLToPath(trimmed);
@@ -93,9 +119,16 @@ function expandPath(inputPath) {
   const home = os.homedir();
   if (trimmed === '~') return home;
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(home, trimmed.slice(2));
+    return stripOptionalLineSuffix(path.join(home, trimmed.slice(2)));
   }
-  return path.resolve(trimmed);
+  if (!path.isAbsolute(trimmed)) {
+    const baseCandidates = [appState.lastPath, home, process.cwd()].filter(Boolean);
+    for (const base of baseCandidates) {
+      const candidate = stripOptionalLineSuffix(path.resolve(base, trimmed));
+      if (pathExists(candidate)) return candidate;
+    }
+  }
+  return stripOptionalLineSuffix(path.resolve(trimmed));
 }
 
 function getAppDataDir() {
@@ -131,8 +164,9 @@ function getQuickRoots() {
   const pushRoot = (label, rawPath, category, badge) => {
     if (!rawPath) return;
     const resolved = expandPath(rawPath);
-    if (seen.has(resolved) || !isDirectoryPath(resolved)) return;
-    seen.add(resolved);
+    const key = IS_WIN ? resolved.toLowerCase() : resolved;
+    if (seen.has(key) || !isDirectoryPath(resolved)) return;
+    seen.add(key);
     roots.push({ label, path: resolved, category, badge: badge || null });
   };
 
@@ -140,9 +174,9 @@ function getQuickRoots() {
   const cwdRoot = cwd ? path.parse(cwd).root : '/';
   const isUsefulCwd =
     cwd &&
-    cwd !== cwdRoot &&
-    cwd !== PLUGIN_ROOT &&
-    cwd !== home;
+    !samePath(cwd, cwdRoot) &&
+    !samePath(cwd, PLUGIN_ROOT) &&
+    !samePath(cwd, home);
 
   if (isUsefulCwd) {
     pushRoot(path.basename(cwd) || '当前工作区', cwd, 'workspace', '工作区');
@@ -155,15 +189,20 @@ function getQuickRoots() {
 
   pushRoot('反重力产出目录 (brain)', getBrainDir(), 'artifacts', '产物');
 
-  const projectsDir = path.join(home, 'Projects');
-  if (isDirectoryPath(projectsDir)) {
-    pushRoot('Projects', projectsDir, 'workspace', '目录');
+  const workspaceParents = [
+    { dir: path.join(home, 'Documents', 'antigravity'), label: 'Antigravity 工作区', cat: 'workspace' },
+    { dir: path.join(home, 'Projects'), label: 'Projects', cat: 'workspace' },
+  ];
+
+  for (const wp of workspaceParents) {
+    if (!isDirectoryPath(wp.dir)) continue;
+    pushRoot(wp.label, wp.dir, wp.cat, '目录');
     try {
       const projEntries = fs
-        .readdirSync(projectsDir, { withFileTypes: true })
+        .readdirSync(wp.dir, { withFileTypes: true })
         .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
         .map((d) => {
-          const full = path.join(projectsDir, d.name);
+          const full = path.join(wp.dir, d.name);
           let mtimeMs = 0;
           try {
             mtimeMs = fs.statSync(full).mtimeMs;
@@ -179,7 +218,7 @@ function getQuickRoots() {
         pushRoot(proj.name, proj.full, 'recent-project', '项目');
       }
     } catch {
-      // Ignore unreadable Projects directory.
+      // Ignore unreadable workspace parent directory.
     }
   }
 
@@ -206,7 +245,7 @@ function resolveDefaultPath(requestedPath) {
   }
   const cwd = process.cwd();
   const cwdRoot = cwd ? path.parse(cwd).root : '/';
-  if (cwd && cwd !== cwdRoot && cwd !== PLUGIN_ROOT) {
+  if (cwd && !samePath(cwd, cwdRoot) && !samePath(cwd, PLUGIN_ROOT)) {
     return cwd;
   }
   const brain = getBrainDir();
@@ -339,9 +378,11 @@ function collectRecentArtifacts({ includeInternal = false, query = '', limit = 1
     .slice(0, 20);
 
   const items = [];
+  const scanDeadline = Date.now() + 1500;
+  const maxScannedItems = 1200;
 
   const walk = (dir, convId, convRoot, depth) => {
-    if (depth > 3) return;
+    if (depth > 3 || items.length >= maxScannedItems || Date.now() > scanDeadline) return;
     let children;
     try {
       children = fs.readdirSync(dir, { withFileTypes: true });
@@ -349,7 +390,9 @@ function collectRecentArtifacts({ includeInternal = false, query = '', limit = 1
       return;
     }
     for (const entry of children) {
+      if (items.length >= maxScannedItems || Date.now() > scanDeadline) break;
       if (!includeInternal && entry.name.startsWith('.')) continue;
+      if (!includeInternal && entry.name === 'node_modules') continue;
       if (!includeInternal && entry.name.endsWith('.resolved') && entry.name.includes('.metadata.json')) continue;
       if (!includeInternal && entry.name.endsWith('.metadata.json')) continue;
       const fullPath = path.join(dir, entry.name);
@@ -673,16 +716,73 @@ function spawnDetached(command, args, options = {}) {
   });
 }
 
+let winRevealCompilePromise = null;
+
+function findCscExe() {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  const candidates = [
+    path.join(sysRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(sysRoot, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  return candidates.find((p) => pathExists(p)) || null;
+}
+
+async function ensureWinRevealExe() {
+  if (!IS_WIN) return null;
+  const csPath = path.join(PLUGIN_ROOT, 'server', 'win-reveal.cs');
+  if (!pathExists(csPath)) return null;
+  const cscExe = findCscExe();
+  if (!cscExe) return null;
+
+  const srcHash = crypto.createHash('sha256').update(fs.readFileSync(csPath)).digest('hex').slice(0, 12);
+  const cacheDir = DATA_DIR || os.tmpdir();
+  const exePath = path.join(cacheDir, `win-reveal-${srcHash}.exe`);
+  if (pathExists(exePath)) return exePath;
+
+  if (!winRevealCompilePromise) {
+    winRevealCompilePromise = (async () => {
+      try {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        await execFileAsync(cscExe, ['/nologo', '/optimize+', '/target:exe', `/out:${exePath}`, csPath], {
+          timeout: 15000,
+        });
+        return pathExists(exePath) ? exePath : null;
+      } catch (err) {
+        process.stderr.write(`win-reveal compile fallback: ${err instanceof Error ? err.message : String(err)}\n`);
+        return null;
+      } finally {
+        winRevealCompilePromise = null;
+      }
+    })();
+  }
+  return winRevealCompilePromise;
+}
+
 async function revealInFileManager(targetPath) {
   if (IS_MAC) {
     await execFileAsync('open', ['-R', targetPath]);
     return;
   }
   if (IS_WIN) {
-    const winPath = path.win32.normalize(targetPath).replace(/"/g, '');
-    const isRoot = winPath === path.win32.parse(winPath).root;
-    const arg = isRoot ? `"${winPath}"` : `/select,"${winPath}"`;
-    await spawnDetached('explorer.exe', [arg], { windowsVerbatimArguments: true });
+    const winPath = path.win32.normalize(targetPath);
+    const exePath = await ensureWinRevealExe();
+    if (exePath) {
+      try {
+        const b64 = Buffer.from(winPath, 'utf8').toString('base64');
+        await execFileAsync(exePath, ['--reveal-b64', b64], { timeout: 8000 });
+        return;
+      } catch (err) {
+        process.stderr.write(`win-reveal fallback to explorer.exe: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    const safePath = winPath.replace(/"/g, '');
+    const isRoot = safePath === path.win32.parse(safePath).root;
+    if (isRoot || safePath.includes(',')) {
+      const openDir = isDirectoryPath(safePath) ? safePath : path.win32.dirname(safePath);
+      await spawnDetached('explorer.exe', [`"${openDir}"`], { windowsVerbatimArguments: true });
+    } else {
+      await spawnDetached('explorer.exe', [`/select,"${safePath}"`], { windowsVerbatimArguments: true });
+    }
     return;
   }
   const openDir = isDirectoryPath(targetPath) ? targetPath : path.dirname(targetPath);
@@ -695,8 +795,19 @@ async function openWithDefaultApp(targetPath) {
     return;
   }
   if (IS_WIN) {
-    const winPath = path.win32.normalize(targetPath).replace(/"/g, '');
-    await spawnDetached('explorer.exe', [`"${winPath}"`], { windowsVerbatimArguments: true });
+    const winPath = path.win32.normalize(targetPath);
+    const exePath = await ensureWinRevealExe();
+    if (exePath) {
+      try {
+        const b64 = Buffer.from(winPath, 'utf8').toString('base64');
+        await execFileAsync(exePath, ['--open-b64', b64], { timeout: 8000 });
+        return;
+      } catch (err) {
+        process.stderr.write(`win-open fallback to explorer.exe: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    const safePath = winPath.replace(/"/g, '');
+    await spawnDetached('explorer.exe', [`"${safePath}"`], { windowsVerbatimArguments: true });
     return;
   }
   await execFileAsync('xdg-open', [targetPath]);
@@ -973,6 +1084,14 @@ async function handleMessage(msg) {
     sendError(id, -32603, err instanceof Error ? err.message : String(err));
   }
 }
+
+process.on('uncaughtException', (err) => {
+  process.stderr.write(`Uncaught exception: ${err instanceof Error ? err.stack || err.message : String(err)}\n`);
+});
+
+process.on('unhandledRejection', (reason) => {
+  process.stderr.write(`Unhandled rejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}\n`);
+});
 
 const rl = readline.createInterface({
   input: process.stdin,
